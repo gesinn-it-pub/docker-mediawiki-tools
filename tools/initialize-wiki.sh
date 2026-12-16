@@ -47,6 +47,37 @@ setup_local_settings() {
     echo "=== Setting up LocalSettings.php ==="
 }
 
+CIRRUS_MARKER=/data/.cirrus-indexed
+
+# Name and uuid of every search index except the metastore. A recreated index gets a new uuid.
+cirrus_signature() {
+    curl -s "http://$ELASTICSEARCH_HOST:9200/_cat/indices?h=index,uuid&s=index" | grep -v '^mw_cirrus_metastore' | tr -s ' ' | tr '\n' ';' || true
+}
+
+ensure_cirrus() {
+    # Idempotent: runs on every start. Creates missing search indices and fills them unless the marker says
+    # that exactly these indices have been filled completely before.
+    [ "$ELASTICSEARCH_HOST" != "" ] || return 0
+    echo "--- Ensuring Cirrus Search indices ---"
+    wait-for-it.sh -h "$ELASTICSEARCH_HOST" -p 9200 -t 120
+    # shellcheck disable=SC2016
+    echo '<?php $wgDisableSearchUpdate = true; $wgCirrusSearchDisableUpdate = true;' > LocalSettings.TMP.php
+    trap 'rm -f LocalSettings.TMP.php' EXIT
+    php extensions/Cirrussearch/maintenance/UpdateSearchIndexConfig.php
+    rm -f LocalSettings.TMP.php
+    trap - EXIT
+    signature=$(cirrus_signature)
+    if [ -n "$signature" ] && [ "$signature" = "$(cat "$CIRRUS_MARKER" 2>/dev/null || true)" ]; then
+        echo "--- Search indices already present and filled ---"
+    else
+        echo "--- Search indices are new or were not filled completely, filling them ---"
+        rm -f "$CIRRUS_MARKER"
+        php extensions/Cirrussearch/maintenance/ForceSearchIndex.php --skipLinks --indexOnSkip
+        php extensions/Cirrussearch/maintenance/ForceSearchIndex.php --skipParse
+        echo "$signature" > "$CIRRUS_MARKER"
+    fi
+}
+
 initialize_cirrus() {
     if [ "$ELASTICSEARCH_HOST" != "" ]; then
         echo "--- Initializing Cirrus Search ---"
@@ -68,6 +99,7 @@ initialize_cirrus() {
         rm -f LocalSettings.TMP.php
         php extensions/Cirrussearch/maintenance/ForceSearchIndex.php --skipLinks --indexOnSkip
         php extensions/Cirrussearch/maintenance/ForceSearchIndex.php --skipParse
+        cirrus_signature > "$CIRRUS_MARKER"
         trap - EXIT
     fi
 }
@@ -116,3 +148,5 @@ else
         save_settings
     fi
 fi
+
+ensure_cirrus
