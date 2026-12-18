@@ -153,6 +153,7 @@ earlier ones is not established, so this is an observation, not a guarantee.
 
 ```sh
 bash tests/test-run-jobs-daemon.sh   # daemon lock, TERM handling and restart, with stubbed sudo/php
+bash tests/test-ensure-cirrus.sh      # search index handling on start (create, rebuild after drift, fill, marker), with stubbed php/curl
 php tests/test-job-wake.php            # wake-up sender: never blocks, never throws (no MediaWiki needed)
 JOB_RUNNER_TEST_ALLOW_DESTRUCTIVE=1 bash tests/test-job-runner.sh <container>   # needs a running throw-away wiki
 ```

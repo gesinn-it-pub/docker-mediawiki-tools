@@ -47,25 +47,60 @@ setup_local_settings() {
     echo "=== Setting up LocalSettings.php ==="
 }
 
-CIRRUS_MARKER=/data/.cirrus-indexed
+CIRRUS_MARKER=${CIRRUS_MARKER:-/data/.cirrus-indexed}
+
+# Exit status of update_search_index_config when CirrusSearch refuses to change an existing index in place.
+CIRRUS_INDEX_DRIFT=75
 
 # Name and uuid of every search index except the metastore. A recreated index gets a new uuid.
 cirrus_signature() {
     curl -s "http://$ELASTICSEARCH_HOST:9200/_cat/indices?h=index,uuid&s=index" | grep -v '^mw_cirrus_metastore' | tr -s ' ' | tr '\n' ';' || true
 }
 
+# Runs UpdateSearchIndexConfig.php with search updates disabled (otherwise wiki_content would be auto-created as a
+# plain index instead of an alias, see initialize_cirrus). Extra arguments are passed on.
+# Returns the exit status of the script, or CIRRUS_INDEX_DRIFT if it stopped with "cannot correct": an existing index
+# differs from the configuration in a way CirrusSearch only changes by rebuilding it (analyzers, shard count, alias
+# held by another index), typically after an image update. Any other failure (Elasticsearch trouble) stays a failure.
+update_search_index_config() {
+    local log rc
+    log=$(mktemp)
+    # shellcheck disable=SC2016
+    echo '<?php $wgDisableSearchUpdate = true; $wgCirrusSearchDisableUpdate = true;' > LocalSettings.TMP.php
+    # shellcheck disable=SC2064
+    trap "rm -f LocalSettings.TMP.php '$log'" EXIT
+    set +e
+    php extensions/Cirrussearch/maintenance/UpdateSearchIndexConfig.php "$@" 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+    set -e
+    if [ "$rc" -ne 0 ] && grep -q 'cannot correct' "$log"; then
+        rc=$CIRRUS_INDEX_DRIFT
+    fi
+    rm -f LocalSettings.TMP.php "$log"
+    trap - EXIT
+    return "$rc"
+}
+
 ensure_cirrus() {
-    # Idempotent: runs on every start. Creates missing search indices and fills them unless the marker says
-    # that exactly these indices have been filled completely before.
+    # Idempotent: runs on every start. Creates missing search indices, rebuilds those that no longer match the
+    # configuration and fills them unless the marker says that exactly these indices have been filled completely
+    # before. The search index is derived data: the wiki database is the source of truth, so a rebuild is always safe.
     [ "$ELASTICSEARCH_HOST" != "" ] || return 0
     echo "--- Ensuring Cirrus Search indices ---"
     wait_for_elasticsearch
-    # shellcheck disable=SC2016
-    echo '<?php $wgDisableSearchUpdate = true; $wgCirrusSearchDisableUpdate = true;' > LocalSettings.TMP.php
-    trap 'rm -f LocalSettings.TMP.php' EXIT
-    php extensions/Cirrussearch/maintenance/UpdateSearchIndexConfig.php
-    rm -f LocalSettings.TMP.php
-    trap - EXIT
+    local rc=0
+    update_search_index_config || rc=$?
+    if [ "$rc" -eq "$CIRRUS_INDEX_DRIFT" ]; then
+        echo "--- Search indices do not match the configuration (e.g. after an update), rebuilding them ---"
+        # The indices are about to be dropped: nothing vouches for their content any more.
+        rm -f "$CIRRUS_MARKER"
+        rc=0
+        update_search_index_config --startOver || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+        echo "UpdateSearchIndexConfig.php failed with exit status $rc" >&2
+        return 1
+    fi
     signature=$(cirrus_signature)
     if [ -n "$signature" ] && [ "$signature" = "$(cat "$CIRRUS_MARKER" 2>/dev/null || true)" ]; then
         echo "--- Search indices already present and filled ---"
