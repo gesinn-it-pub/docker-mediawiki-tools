@@ -59,7 +59,7 @@ ensure_cirrus() {
     # that exactly these indices have been filled completely before.
     [ "$ELASTICSEARCH_HOST" != "" ] || return 0
     echo "--- Ensuring Cirrus Search indices ---"
-    wait-for-it.sh -h "$ELASTICSEARCH_HOST" -p 9200 -t 120
+    wait_for_elasticsearch
     # shellcheck disable=SC2016
     echo '<?php $wgDisableSearchUpdate = true; $wgCirrusSearchDisableUpdate = true;' > LocalSettings.TMP.php
     trap 'rm -f LocalSettings.TMP.php' EXIT
@@ -82,7 +82,7 @@ initialize_cirrus() {
     if [ "$ELASTICSEARCH_HOST" != "" ]; then
         echo "--- Initializing Cirrus Search ---"
         echo "Waiting for elasticsearch server to be ready..."
-        wait-for-it.sh -h "$ELASTICSEARCH_HOST" -p 9200 -t 120
+        wait_for_elasticsearch
         # Updates must stay disabled while UpdateSearchIndexConfig runs, otherwise
         # wiki_content would be auto-created as a plain index instead of an alias.
         # shellcheck disable=SC2016
@@ -107,6 +107,18 @@ initialize_cirrus() {
 save_settings() {
     echo "--- Saving LocalSettings for later ---"
     save-wiki-settings.sh
+}
+
+# Port 9200 answers long before the shards of existing indices are active again after an Elasticsearch start.
+# CirrusSearch maintenance scripts fail with "missing shards" in that window, so wait until all primary shards
+# are active (cluster status yellow or green) before using the indices.
+wait_for_elasticsearch() {
+    wait-for-it.sh -h "$ELASTICSEARCH_HOST" -p 9200 -t 120
+    local timeout="${ELASTICSEARCH_READY_TIMEOUT:-120}s"
+    if ! curl -fsS -o /dev/null "http://$ELASTICSEARCH_HOST:9200/_cluster/health?wait_for_status=yellow&timeout=$timeout"; then
+        echo "Elasticsearch did not reach cluster status yellow in time" >&2
+        return 1
+    fi
 }
 
 restore_settings() {
