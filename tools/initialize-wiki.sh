@@ -4,6 +4,15 @@ set -euo pipefail
 
 ELASTICSEARCH_HOST=${ELASTICSEARCH_HOST:-}
 
+# Held for the whole run: run-jobs-daemon.sh starts no job runner meanwhile. A long-running runner keeps the settings it
+# was started with, so one started while the search updates are disabled (LocalSettings.TMP.php) would drop the index
+# jobs without any message. The lock is released by the kernel when the flock process ends, so it cannot stay behind,
+# and -o keeps it away from child processes that might outlive this script.
+if [ "${WIKI_INIT_LOCKED:-}" != 1 ]; then
+    WIKI_INIT_LOCKED=1 exec flock -o "${WIKI_INIT_LOCK_FILE:-/tmp/wiki-init.lock}" bash "${BASH_SOURCE[0]}" "$@"
+fi
+unset WIKI_INIT_LOCKED
+
 setup_local_settings() {
     echo "--- Setting up LocalSettings.php ---"
 
@@ -47,25 +56,6 @@ setup_local_settings() {
     echo "=== Setting up LocalSettings.php ==="
 }
 
-# Removes the temporary settings and ends the job runners that are running now. A long-running runner keeps the settings
-# it was started with: one started while the search updates were disabled would take the index jobs and drop them
-# without any message. Whatever keeps the runners alive starts fresh ones. Waits for the old ones to be gone, so that
-# none of them takes a job that is queued afterwards.
-remove_temporary_settings() {
-    rm -f LocalSettings.TMP.php
-    local pids
-    pids=$(pgrep -f '[j]ob-runner\.php' || true)
-    [ -n "$pids" ] || return 0
-    # shellcheck disable=SC2086
-    kill -TERM $pids 2>/dev/null || true
-    for _ in $(seq 1 100); do
-        # shellcheck disable=SC2086
-        kill -0 $pids 2>/dev/null || return 0
-        sleep 0.1
-    done
-    echo "WARNING: job runners started with temporary settings are still running: $pids" >&2
-}
-
 CIRRUS_MARKER=${CIRRUS_MARKER:-/data/.cirrus-indexed}
 
 # Exit status of update_search_index_config when CirrusSearch refuses to change an existing index in place.
@@ -87,7 +77,7 @@ update_search_index_config() {
     # shellcheck disable=SC2016
     echo '<?php $wgDisableSearchUpdate = true; $wgCirrusSearchDisableUpdate = true;' > LocalSettings.TMP.php
     # shellcheck disable=SC2064
-    trap "remove_temporary_settings; rm -f '$log'" EXIT
+    trap "rm -f LocalSettings.TMP.php '$log'" EXIT
     set +e
     php extensions/Cirrussearch/maintenance/UpdateSearchIndexConfig.php "$@" 2>&1 | tee "$log"
     rc=${PIPESTATUS[0]}
@@ -95,8 +85,7 @@ update_search_index_config() {
     if [ "$rc" -ne 0 ] && grep -q 'cannot correct' "$log"; then
         rc=$CIRRUS_INDEX_DRIFT
     fi
-    remove_temporary_settings
-    rm -f "$log"
+    rm -f LocalSettings.TMP.php "$log"
     trap - EXIT
     return "$rc"
 }
@@ -144,7 +133,7 @@ initialize_cirrus() {
         echo '<?php $wgDisableSearchUpdate = true; $wgCirrusSearchDisableUpdate = true;' > LocalSettings.TMP.php
         # Ensure LocalSettings.TMP.php is always removed, even if a command below
         # fails and set -e aborts the script (prevents stale TMP on container restart)
-        trap remove_temporary_settings EXIT
+        trap 'rm -f LocalSettings.TMP.php' EXIT
         php extensions/Cirrussearch/maintenance/UpdateSearchIndexConfig.php
         # The disable flags must NOT be active for ForceSearchIndex, nor in any job runner
         # afterwards: its writes are queued as ElasticaWrite jobs (unless
@@ -152,7 +141,7 @@ initialize_cirrus() {
         # jobs while the flags are set, so nothing would be indexed (silent no-op).
         # CirrusSearch REL1_46 and newer additionally abort ForceSearchIndex when
         # $wgCirrusSearchDisableUpdate is true; REL1_43 does not.
-        remove_temporary_settings
+        rm -f LocalSettings.TMP.php
         php extensions/Cirrussearch/maintenance/ForceSearchIndex.php --skipLinks --indexOnSkip
         php extensions/Cirrussearch/maintenance/ForceSearchIndex.php --skipParse
         cirrus_signature > "$CIRRUS_MARKER"
@@ -211,7 +200,7 @@ else
         # Only then remove TMP and run initialize_cirrus, ensuring ForceSearchIndex
         # is the last operation that writes to Elasticsearch.
         run-jobs.sh
-        remove_temporary_settings
+        rm -f LocalSettings.TMP.php
         initialize_cirrus
         save_settings
     fi

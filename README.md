@@ -44,7 +44,9 @@ called periodically (e.g. by an Ofelia `job-exec`). While the lock file
 bootstraps MediaWiki once and then polls the job table with a single query (no process start per
 tick), so waiting jobs are picked up within the poll interval or immediately after a wake-up.
 `run-jobs-daemon.sh` keeps it alive (as `www-data`) and is safe to start repeatedly: a lock makes
-a second instance with the same arguments exit at once.
+a second instance with the same arguments exit at once. While `initialize-wiki.sh` is running, no
+runner is started: a runner keeps the settings it was started with, including those that are only
+meant for the initialization.
 
 ```sh
 run-jobs-daemon.sh --type=smw.update --then-all
@@ -142,6 +144,7 @@ with `RUN_JOBS_PHP_OPTS`; set it to the empty string to disable.
 |----------|---------|---------|---------|
 | `RUN_JOBS_LOCK_FILE` | run-jobs.sh, job-runner.php | `/tmp/run-jobs.lock` | Pause while this file exists |
 | `RUN_JOBS_PHP_OPTS` | run-jobs-daemon.sh | OPcache file cache | PHP options for the runner; `""` disables |
+| `WIKI_INIT_LOCK_FILE` | initialize-wiki.sh, run-jobs-daemon.sh | `/tmp/wiki-init.lock` | No runner is started while the initialization holds this lock |
 | `RUN_JOBS_WAKE_SOCKET` | job-runner.php, job-wake.php | `/tmp/run-jobs.wake` | Wake-up socket path |
 | `MW_INSTALL_PATH` | job-runner.php | `/var/www/html` | MediaWiki root |
 

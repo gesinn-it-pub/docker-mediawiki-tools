@@ -18,7 +18,7 @@ check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected 
 printf '#!/bin/sh\nshift 2; exec "$@"\n' > "$tmp/sudo"
 printf '#!/bin/sh\necho start >> "%s/log"\nexec sleep 30\n' "$tmp" > "$tmp/php"
 chmod +x "$tmp/sudo" "$tmp/php"
-export RUN_JOBS_PHP_OPTS=""
+export RUN_JOBS_PHP_OPTS="" WIKI_INIT_LOCK_FILE="$tmp/wiki-init.lock"
 
 PATH="$tmp:$PATH" bash "$DAEMON" "$args" & daemon=$!
 sleep 1
@@ -37,4 +37,26 @@ kill -TERM "$daemon"
 wait "$daemon"
 n=$(wc -l < "$tmp/log2")
 check "failing runner restarted 2-4 times in 2.5 s" yes "$([ "$n" -ge 2 ] && [ "$n" -le 4 ] && echo yes || echo "no ($n)")"
+# No runner is started while the initialization holds its lock.
+printf '#!/bin/sh\necho start >> "%s/log3"\nexec sleep 30\n' "$tmp" > "$tmp/php"
+: > "$tmp/log3"
+started() { wc -l < "$tmp/log3"; }
+flock "$WIKI_INIT_LOCK_FILE" sleep 3 & holder=$!
+sleep 0.3
+PATH="$tmp:$PATH" bash "$DAEMON" "$args" & daemon=$!
+sleep 1.5
+check "no runner while the lock is held" 0 "$(started)"
+wait "$holder"; sleep 1
+check "runner starts once the lock is free" 1 "$(started)"
+kill -TERM "$daemon"; wait "$daemon"
+
+flock "$WIKI_INIT_LOCK_FILE" sleep 8 & holder=$!
+sleep 0.3
+PATH="$tmp:$PATH" bash "$DAEMON" "$args" & daemon=$!
+sleep 1
+t=$(date +%s); kill -TERM "$daemon"; wait "$daemon"
+check "TERM ends a waiting daemon with 0" 0 $?
+check "a waiting daemon stops within 2 s" yes "$([ $(($(date +%s) - t)) -le 2 ] && echo yes || echo no)"
+pkill -P "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+
 exit $fail

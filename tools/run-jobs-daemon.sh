@@ -18,6 +18,8 @@
 ##                      a shared-memory cache is useless for short-lived CLI
 ##                      processes). Set to "" to disable.
 ##   RUN_JOBS_LOCK_FILE, RUN_JOBS_WAKE_SOCKET: see job-runner.php.
+##   WIKI_INIT_LOCK_FILE  No runner is started while initialize-wiki.sh holds
+##                      this lock. Default: /tmp/wiki-init.lock
 ##
 ## Example:   run-jobs-daemon.sh --type=smw.update --then-all
 
@@ -44,7 +46,14 @@ stop=0
 pid=""
 trap 'stop=1; [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null' TERM INT
 
+init_lock="${WIKI_INIT_LOCK_FILE:-/tmp/wiki-init.lock}"
+
 while [ "$stop" = 0 ]; do
+  # Wait while the wiki is being initialized: a runner started now would keep the temporary settings. Only a timeout
+  # (75) means "locked"; any other failure of flock must not stop the job processing.
+  flock -s -w 1 -E 75 "$init_lock" true 9>&-
+  [ $? = 75 ] && continue
+  [ "$stop" = 0 ] || break
   # fd 9 is closed for the runner so that it never keeps the lock alive.
   sudo -u www-data php "${php_opts[@]}" "$TOOLS_DIR/job-runner.php" "$@" 9>&- &
   pid=$!

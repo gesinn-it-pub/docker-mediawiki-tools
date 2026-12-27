@@ -23,6 +23,9 @@ cat > "$tmp/bin/php" <<'EOF'
 # $1 = maintenance script, rest = options. State and switches live in $STUB.
 script=$(basename "$1"); shift
 echo "$script $*" >> "$STUB/calls"
+flock -n -s "$WIKI_INIT_LOCK_FILE" true && echo "$script" >> "$STUB/unlocked"
+[ -e "$STUB/leave-child" ] && { sleep 20 > /dev/null 2>&1 & echo $! >> "$STUB/children"; }
+[ -e "$STUB/hang" ] && { echo $$ > "$STUB/hanging"; exec sleep 20; }
 [ -e LocalSettings.TMP.php ] && echo "tmp-present $script" >> "$STUB/calls"
 case "$script" in
 UpdateSearchIndexConfig.php)
@@ -49,16 +52,11 @@ esac
 exit 1
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/wait-for-it.sh"
-# the job runners of the container: only the one a case names, never a process of the host
-cat > "$tmp/bin/pgrep" <<'EOF'
-#!/bin/bash
-[ -e LocalSettings.TMP.php ] && echo "tmp-present pgrep" >> "$STUB/calls"
-echo "pgrep" >> "$STUB/calls"
-cat "$STUB/runner-pid" 2>/dev/null
-EOF
 chmod +x "$tmp/bin/"*
 
 export STUB="$tmp/stub" CIRRUS_MARKER="$tmp/data/.cirrus-indexed" ELASTICSEARCH_HOST=es
+export WIKI_INIT_LOCK_FILE="$tmp/wiki-init.lock"
+free() { flock -n "$WIKI_INIT_LOCK_FILE" true && echo free || echo held; }
 mkdir -p "$STUB"
 
 # start: runs the script like a container start; resets the call log, keeps indices and marker
@@ -109,14 +107,22 @@ start; check "next start exits 0" 0 $?
 check "next start fills again" 2 "$(count ForceSearchIndex.php)"
 test -e "$CIRRUS_MARKER"; check "next start writes the marker" 0 $?
 
-# 7. A job runner that started while search updates were disabled is ended before the indices are filled.
+# 7. The initialization lock is held for the whole run and never stays behind.
 touch "$STUB/drift"
-(sleep 60 > /dev/null 2>&1 & echo $! > "$STUB/runner-pid")
-runner=$(cat "$STUB/runner-pid")
-start; check "start with a running job runner exits 0" 0 $?
-kill -0 "$runner" 2>/dev/null; check "job runner is ended" 1 $?
-check "runners are looked up after the settings are removed" 0 "$(count 'tmp-present pgrep')"
-check "runners are ended before the fill" "pgrep" "$(grep -E '^(pgrep|ForceSearchIndex)' "$STUB/calls" | head -n 1)"
-rm -f "$STUB/runner-pid"
+start; check "start with drift exits 0" 0 $?
+check "lock held during every maintenance script" "" "$(cat "$STUB/unlocked" 2>/dev/null)"
+check "lock free after a successful start" free "$(free)"
+touch "$STUB/es-down"; start; rm -f "$STUB/es-down"
+check "lock free after a failed start" free "$(free)"
+touch "$STUB/leave-child"; rm -f "$CIRRUS_MARKER"; start; rm -f "$STUB/leave-child"
+check "lock free although a child process is still running" free "$(free)"
+kill $(cat "$STUB/children") 2>/dev/null
+touch "$STUB/hang"
+(cd "$tmp/wiki" && PATH="$tmp/bin:$PATH" exec setsid bash "$SCRIPT" > "$STUB/out" 2>&1) & init=$!
+for _ in $(seq 50); do [ -s "$STUB/hanging" ] && break; sleep 0.1; done
+check "lock held while the start script runs" held "$(free)"
+kill -KILL -- "-$init"; wait "$init" 2>/dev/null
+check "lock free after the start was killed with SIGKILL" free "$(free)"
+rm -f "$STUB/hang"
 
 exit $fail
