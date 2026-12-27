@@ -49,6 +49,13 @@ esac
 exit 1
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/wait-for-it.sh"
+# the job runners of the container: only the one a case names, never a process of the host
+cat > "$tmp/bin/pgrep" <<'EOF'
+#!/bin/bash
+[ -e LocalSettings.TMP.php ] && echo "tmp-present pgrep" >> "$STUB/calls"
+echo "pgrep" >> "$STUB/calls"
+cat "$STUB/runner-pid" 2>/dev/null
+EOF
 chmod +x "$tmp/bin/"*
 
 export STUB="$tmp/stub" CIRRUS_MARKER="$tmp/data/.cirrus-indexed" ELASTICSEARCH_HOST=es
@@ -101,5 +108,15 @@ rm -f "$STUB/fill-fails"
 start; check "next start exits 0" 0 $?
 check "next start fills again" 2 "$(count ForceSearchIndex.php)"
 test -e "$CIRRUS_MARKER"; check "next start writes the marker" 0 $?
+
+# 7. A job runner that started while search updates were disabled is ended before the indices are filled.
+touch "$STUB/drift"
+(sleep 60 > /dev/null 2>&1 & echo $! > "$STUB/runner-pid")
+runner=$(cat "$STUB/runner-pid")
+start; check "start with a running job runner exits 0" 0 $?
+kill -0 "$runner" 2>/dev/null; check "job runner is ended" 1 $?
+check "runners are looked up after the settings are removed" 0 "$(count 'tmp-present pgrep')"
+check "runners are ended before the fill" "pgrep" "$(grep -E '^(pgrep|ForceSearchIndex)' "$STUB/calls" | head -n 1)"
+rm -f "$STUB/runner-pid"
 
 exit $fail
